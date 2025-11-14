@@ -211,6 +211,13 @@ CalDAV and CardDAV
     on the server you don't want to synchronize, use ``item_types = ["VEVENT",
     "VTODO"]``.
 
+    Calendar subscriptions discovered through CalDAV are read-only and fetched
+    directly from their source URL. Their original event UIDs are preserved.
+    The ``start_date``, ``end_date`` and ``item_types`` filters do not apply to
+    subscription feeds. Authentication and TLS settings from the CalDAV server
+    are only reused for sources with the same scheme, host and port. External
+    sources use default TLS verification and no CalDAV credentials.
+
     :param start_date: Start date of timerange to show, default -inf.
     :param end_date: End date of timerange to show, default +inf.
     :param item_types: Kind of items to show. The default, the empty list, is

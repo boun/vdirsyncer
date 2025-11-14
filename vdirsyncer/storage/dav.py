@@ -26,10 +26,12 @@ from vdirsyncer.vobject import Item
 
 from .base import Storage
 from .base import normalize_meta_value
+from .http import HttpStorage
 
 dav_logger = logging.getLogger(__name__)
 
 CALDAV_DT_FORMAT = "%Y%m%dT%H%M%SZ"
+CALENDARSERVER_NS = "http://calendarserver.org/ns/"
 
 
 async def _assert_multistatus_success(r):
@@ -231,20 +233,35 @@ class Discover:
             self._find_collections_impl(await self.find_home())
         )
 
-    def _check_collection_resource_type(self, response):
+    def _props_from_response(self, response):
+        props = _merge_xml(response.findall("{DAV:}propstat/{DAV:}prop"))
+        if props is None or len(props) == 0:
+            dav_logger.debug("Skipping, missing <prop>: %s", response)
+            return None
+        return props
+
+    def _check_collection_resource_type(self, props):
         if self._resourcetype is None:
             return True
 
-        props = _merge_xml(response.findall("{DAV:}propstat/{DAV:}prop"))
-        if props is None or not props:
-            dav_logger.debug("Skipping, missing <prop>: %s", response)
-            return False
         if props.find("{DAV:}resourcetype/" + self._resourcetype) is None:
             dav_logger.debug(
-                "Skipping, not of resource type %s: %s", self._resourcetype, response
+                "Skipping, not of resource type %s: %s", self._resourcetype, props
             )
             return False
         return True
+
+    @staticmethod
+    def _href_from_response(response, request_url):
+        href = response.find("{DAV:}href")
+        if href is None:
+            raise InvalidXMLResponse("Missing href tag for collection props.")
+        return urlparse.urljoin(str(request_url), href.text)
+
+    def _collection_info_from_response(self, response, props, request_url):
+        if not self._check_collection_resource_type(props):
+            return None
+        return {"href": self._href_from_response(response, request_url)}
 
     async def _find_collections_impl(self, url):
         headers = self.session.get_default_headers()
@@ -255,23 +272,34 @@ class Discover:
         root = _parse_xml(await r.content.read())
         done = set()
         for response in root.findall("{DAV:}response"):
-            if not self._check_collection_resource_type(response):
+            props = self._props_from_response(response)
+            if props is None:
                 continue
 
-            href = response.find("{DAV:}href")
-            if href is None:
-                raise InvalidXMLResponse("Missing href tag for collection props.")
-            href = urlparse.urljoin(str(r.url), href.text)
+            info = self._collection_info_from_response(response, props, r.url)
+            if info is None:
+                continue
+
+            href = info["href"]
             if href not in done:
                 done.add(href)
-                yield {"href": href}
+                yield info
 
     async def discover(self):
         for c in await self.find_collections():
             url = c["href"]
-            collection = self._get_collection_from_url(url)
+            collection = c.get("collection")
+            if not collection:
+                collection = self._get_collection_from_url(url)
             storage_args = dict(self.kwargs)
-            storage_args.update({"url": url, "collection": collection})
+            storage_args.update(
+                {
+                    "url": c.get("storage_url", url),
+                    "collection": collection,
+                }
+            )
+            if "type" in c:
+                storage_args["type"] = c["type"]
             yield storage_args
 
     async def create(self, collection):
@@ -332,6 +360,64 @@ class CalDiscover(Discover):
     """
     _homeset_tag = f"{{{_namespace}}}calendar-home-set"
     _well_known_uri = "/.well-known/caldav"
+    _collection_xml = b"""
+    <propfind xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"
+              xmlns:cs="http://calendarserver.org/ns/">
+        <prop>
+            <resourcetype />
+            <cs:source />
+        </prop>
+    </propfind>
+    """
+
+    async def discover(self):
+        async for args in super().discover():
+            if args.get("type") == "subscribed_calendar":
+                # Explicit overrides also survive the discovery cache merging
+                # these arguments back into the original CalDAV configuration.
+                args.update(start_date=None, end_date=None, item_types=())
+                source = urlparse.urlparse(args["url"])
+                server = urlparse.urlparse(self.kwargs["url"])
+
+                def origin(url):
+                    port = url.port
+                    if port is None:
+                        port = 443 if url.scheme == "https" else 80
+                    return url.scheme, url.hostname, port
+
+                if origin(source) != origin(server):
+                    args.update(
+                        username="",
+                        password="",
+                        auth=None,
+                        auth_cert=None,
+                        verify=None,
+                        verify_fingerprint=None,
+                    )
+            yield args
+
+    def _collection_info_from_response(self, response, props, request_url):
+        subscribed = props.find(
+            f"{{DAV:}}resourcetype/{{{CALENDARSERVER_NS}}}subscribed"
+        )
+        if subscribed is not None:
+            source_href = props.find(f"{{{CALENDARSERVER_NS}}}source/{{DAV:}}href")
+            if source_href is None or not getattr(source_href, "text", None):
+                dav_logger.debug(
+                    "Skipping subscribed collection without <cs:source>/<d:href>."
+                )
+                return None
+
+            href = self._href_from_response(response, request_url)
+            storage_url = urlparse.urljoin(str(request_url), source_href.text)
+            return {
+                "href": href,
+                "storage_url": storage_url,
+                "type": "subscribed_calendar",
+                "collection": self._get_collection_from_url(href),
+            }
+
+        return super()._collection_info_from_response(response, props, request_url)
 
 
 class CardDiscover(Discover):
@@ -925,3 +1011,20 @@ class CardDAVStorage(DAVStorage):
             ),
         }
     )
+
+
+class SubscribedCalendar(HttpStorage):
+    """Read-only storage that fetches items from CalDAV subscription sources."""
+
+    storage_name = "subscribed_calendar"
+    _ignore_uids = False
+
+    def __init__(
+        self, collection=None, start_date=None, end_date=None, item_types=(), **kwargs
+    ):
+        # A subscription's collection identifies the DAV resource, not a path
+        # relative to its feed URL. Keep it out of HttpStorage's URL resolution.
+        super().__init__(collection=None, **kwargs)
+        self.collection = collection
+        if collection and self.instance_name:
+            self.instance_name = f"{self.instance_name}/{collection}"

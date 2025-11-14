@@ -14,6 +14,10 @@ from tests import TASK_TEMPLATE
 from tests import VCARD_TEMPLATE
 from tests.storage import format_item
 from vdirsyncer import exceptions
+from vdirsyncer.cli.discover import DiscoverResult
+from vdirsyncer.cli.discover import _compress_collections_cache
+from vdirsyncer.cli.discover import _expand_collections_cache
+from vdirsyncer.cli.utils import storage_instance_from_config
 from vdirsyncer.storage.dav import CalDAVStorage
 
 from . import DAVStorageTests
@@ -172,3 +176,127 @@ class TestCalDAVStorage(DAVStorageTests):
         assert await hrefs() == {event}
         s.item_types = ()
         assert await hrefs() == {event, task}
+
+
+@pytest.mark.parametrize(
+    ("source_url", "authenticated"),
+    [
+        ("/feeds/remote.ics", True),
+        ("https://example.test:443/feeds/remote.ics", True),
+        ("https://external.test/remote.ics", False),
+        ("https://example.test:8443/remote.ics", False),
+        ("http://example.test/remote.ics", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_discover_includes_subscriptions(
+    aio_connector, source_url, authenticated
+):
+    base_url = "https://example.test/caldav/"
+    config = {
+        "type": "caldav",
+        "url": base_url,
+        "username": "user",
+        "password": "secret",
+        "verify_fingerprint": "ab" * 32,
+        "instance_name": "remote",
+        "item_types": ["VTODO"],
+        "start_date": "datetime(2020, 1, 1)",
+        "end_date": "datetime(2021, 1, 1)",
+    }
+    discoverer = DiscoverResult(dict(config), connector=aio_connector)
+
+    body = (
+        dedent(
+            """\
+        <?xml version="1.0" encoding="utf-8"?>
+        <d:multistatus xmlns:d="DAV:"
+            xmlns:cs="http://calendarserver.org/ns/"
+            xmlns:c="urn:ietf:params:xml:ns:caldav">
+            <d:response>
+                <d:href>/calendars/user/regular/</d:href>
+                <d:propstat>
+                    <d:status>HTTP/1.1 200 OK</d:status>
+                    <d:prop>
+                        <d:resourcetype>
+                            <d:collection/>
+                            <c:calendar/>
+                        </d:resourcetype>
+                    </d:prop>
+                </d:propstat>
+            </d:response>
+            <d:response>
+                <d:href>/calendars/user/subscription/</d:href>
+                <d:propstat>
+                    <d:status>HTTP/1.1 200 OK</d:status>
+                    <d:prop>
+                        <d:resourcetype>
+                            <d:collection/>
+                            <cs:subscribed/>
+                        </d:resourcetype>
+                        <cs:source>
+                            <d:href>{source_url}</d:href>
+                        </cs:source>
+                    </d:prop>
+                </d:propstat>
+            </d:response>
+        </d:multistatus>
+        """
+        )
+        .format(source_url=source_url)
+        .encode("utf-8")
+    )
+
+    with aioresponses() as mocks:
+        mocks.add(
+            base_url,
+            method="PROPFIND",
+            status=207,
+            body=body,
+        )
+        results = await discoverer.get_self()
+
+    assert len(results) == 2
+
+    subscription = results["subscription"]
+    assert subscription["type"] == "subscribed_calendar"
+    expected_url = (
+        "https://example.test/feeds/remote.ics"
+        if source_url.startswith("/")
+        else source_url
+    )
+    assert subscription["url"] == expected_url
+    assert subscription["collection"] == "subscription"
+
+    regular = results["regular"]
+    assert regular["type"] == "caldav"
+    assert regular["url"].endswith("/regular/")
+    assert regular["item_types"] == ["VTODO"]
+
+    # Exercise the same merge used when loading a saved discovery result.
+    cached = list(
+        _compress_collections_cache(
+            [("subscription", (subscription, regular))], config, config
+        )
+    )
+    [(_, (subscription, _))] = _expand_collections_cache(cached, config, config)
+    storage = await storage_instance_from_config(subscription, connector=aio_connector)
+    assert storage.url == expected_url
+    assert storage.collection == "subscription"
+    assert storage.read_only
+    assert storage.instance_name == "remote/subscription"
+    assert subscription["verify_fingerprint"] == ("ab" * 32 if authenticated else None)
+    assert bool(storage._settings.get("auth")) == authenticated
+
+    item = format_item(EVENT_TEMPLATE)
+    with aioresponses() as mocks:
+        mocks.get(expected_url, body=item.raw)
+        [(href, _)] = await aiostream.stream.list(storage.list())
+        fetched, _ = await storage.get(href)
+        assert fetched.uid == item.uid
+        [request] = next(iter(mocks.requests.values()))
+        authorization = request.kwargs["headers"].get("Authorization")
+        assert bool(authorization) == authenticated
+
+    with pytest.raises(exceptions.ReadOnlyError):
+        await storage.upload(item)

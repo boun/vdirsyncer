@@ -195,7 +195,7 @@ class DiscoverResult:
             storage_type = self._config["type"]
             rv = {}
             for args in discovered:
-                args["type"] = storage_type
+                args.setdefault("type", storage_type)
                 rv[args["collection"]] = args
             return rv
 

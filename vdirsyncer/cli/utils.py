@@ -34,6 +34,7 @@ class _StorageIndex:
     def __init__(self) -> None:
         self._storages: dict[str, str] = {
             "caldav": "vdirsyncer.storage.dav.CalDAVStorage",
+            "subscribed_calendar": "vdirsyncer.storage.dav.SubscribedCalendar",
             "carddav": "vdirsyncer.storage.dav.CardDAVStorage",
             "filesystem": "vdirsyncer.storage.filesystem.FilesystemStorage",
             "http": "vdirsyncer.storage.http.HttpStorage",
